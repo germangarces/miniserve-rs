@@ -1,17 +1,11 @@
+use http::{Request, Response, Version};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use tracing::info;
+use tracing::{debug, info};
 
-#[derive(Debug)]
-struct Request {
-    method: String,
-    path: String,
-    version: String,
-}
-
-fn parse_request(mut stream: &TcpStream) -> anyhow::Result<(Request)> {
+fn parse_request(mut stream: &TcpStream) -> anyhow::Result<http::Request<()>> {
     let mut buffer = [0u8; 1024];
-    let mut request: Request;
 
     info!("Parsing request");
     let size = stream.read(&mut buffer)?;
@@ -21,29 +15,77 @@ fn parse_request(mut stream: &TcpStream) -> anyhow::Result<(Request)> {
         let mut iter = first_line.split_ascii_whitespace();
         let method = iter.next().unwrap();
         let path = iter.next().unwrap();
-        let version = iter.next().unwrap();
-
-        request = Request {
-            method: method.to_string(),
-            path: path.to_string(),
-            version: version.to_string(),
+        let version = match iter.next().unwrap() {
+            "HTTP/0.9" => Version::HTTP_09,
+            "HTTP/1.0" => Version::HTTP_10,
+            "HTTP/1.1" => Version::HTTP_11,
+            "HTTP/2.0" => Version::HTTP_2,
+            "HTTP/3.0" => Version::HTTP_3,
+            _ => return Err(anyhow::anyhow!("Invalid HTTP version")),
         };
-        info!("Request: {:#?}", request);
-        
+
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .version(version)
+            .body(())
+            .unwrap();
+        debug!("Request: {:#?}", request);
+
         Ok(request)
     } else {
         Err(anyhow::anyhow!("Failed to parse request"))
     }
 }
 
-fn handle_client(mut stream: TcpStream) -> anyhow::Result<()> {
-    info!("New client connected");
+fn create_response(request: &Request<()>) -> anyhow::Result<Response<String>> {
+    match request.uri().path() {
+        "/" => Ok(Response::builder()
+            .header("Content-Type", "text/html")
+            .body(fs::read_to_string("index.html")?)
+            .unwrap()),
+        _ => Ok(Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .body("Not Found".to_string())
+            .unwrap()),
+    }
+}
 
+fn serialize_response(response: &Response<String>) -> Vec<u8> {
+    let body_bytes = response.body().as_bytes();
+
+    let mut response_bytes = format!(
+        "HTTP/1.1 {} {}\r\n",
+        response.status().as_str(),
+        response.status().canonical_reason().unwrap_or("")
+    )
+    .into_bytes();
+
+    for (name, value) in response.headers() {
+        response_bytes.extend_from_slice(
+            format!("{}: {}\r\n", name, value.to_str().unwrap_or("")).as_bytes(),
+        );
+    }
+
+    response_bytes
+        .extend_from_slice(format!("Content-Length: {}\r\n\r\n", body_bytes.len()).as_bytes());
+    response_bytes.extend_from_slice(body_bytes);
+
+    response_bytes
+}
+
+fn handle_client(mut stream: TcpStream) -> anyhow::Result<()> {
+    info!("Handling client request");
     let request = parse_request(&stream)?;
-    info!("Sending response to client");
-    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\n\r\nHello, world!";
-    
-    stream.write(response.as_bytes())?;
+
+    info!("Creating response");
+    let response = create_response(&request).unwrap();
+
+    info!("Serializing response");
+    let response_bytes = serialize_response(&response);
+
+    stream.write_all(&response_bytes)?;
+    stream.flush()?;
 
     Ok(())
 }
