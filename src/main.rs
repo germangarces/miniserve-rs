@@ -1,14 +1,14 @@
 use http::{Request, Response, Version};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info};
 
-fn parse_request(mut stream: &TcpStream) -> anyhow::Result<http::Request<()>> {
+async fn parse_request(stream: &mut TcpStream) -> anyhow::Result<http::Request<()>> {
     let mut buffer = [0u8; 1024];
 
     info!("Parsing request");
-    let size = stream.read(&mut buffer)?;
+    let size = stream.read(&mut buffer).await?;
     let request_string = str::from_utf8(&buffer[..size])?;
 
     if let Some(first_line) = request_string.lines().next() {
@@ -74,9 +74,9 @@ fn serialize_response(response: &Response<String>) -> Vec<u8> {
     response_bytes
 }
 
-fn handle_client(mut stream: TcpStream) -> anyhow::Result<()> {
+async fn handle_client(mut stream: TcpStream) -> anyhow::Result<()> {
     info!("Handling client request");
-    let request = parse_request(&stream)?;
+    let request = parse_request(&mut stream).await?;
 
     info!("Creating response");
     let response = create_response(&request).unwrap();
@@ -84,21 +84,22 @@ fn handle_client(mut stream: TcpStream) -> anyhow::Result<()> {
     info!("Serializing response");
     let response_bytes = serialize_response(&response);
 
-    stream.write_all(&response_bytes)?;
-    stream.flush()?;
+    stream.write_all(&response_bytes).await?;
+    stream.flush().await?;
 
     Ok(())
 }
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().init();
 
     info!("Starting miniserve-rs...");
-    let listener = TcpListener::bind("127.0.0.1:7878")?;
+    let listener = TcpListener::bind("127.0.0.1:7878").await?;
 
-    for stream in listener.incoming() {
-        handle_client(stream?)?;
+    loop {
+        let (socket, _) = listener.accept().await?;
+
+        tokio::spawn(async move { handle_client(socket).await });
     }
-
-    Ok(())
 }
